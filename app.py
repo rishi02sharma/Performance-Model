@@ -83,6 +83,7 @@ def change(scope, remove=(), restore=()):
  new=(old | set(remove))-set(restore)
  if new!=old:
   state['history'].append(old)
+  state['pending'].difference_update(new)
   state['excluded']=new
   state['revision']+=1
 
@@ -90,9 +91,20 @@ def undo(scope):
  state=st.session_state[scope]
  if state['history']:
   state['excluded']=state['history'].pop()
+  state['pending'].difference_update(state['excluded'])
   state['revision']+=1
 
-def chart_changed(scope, widget, visible):
+def clear_selection(scope):
+ state=st.session_state[scope]
+ state['pending'].clear()
+ state['revision']+=1
+
+def unmark(scope,row):
+ state=st.session_state[scope]
+ state['pending'].discard(row)
+ state['revision']+=1
+
+def chart_changed(scope, widget, visible, instant):
  points=st.session_state[widget]['selection']['points']
  ids={str(row):row for row in visible}
  selected=set()
@@ -100,7 +112,16 @@ def chart_changed(scope, widget, visible):
   data=point.get('customdata')
   if isinstance(data,list) and data and str(data[0]) in ids:
    selected.add(ids[str(data[0])])
- change(scope,selected)
+ if not selected:return
+ state=st.session_state[scope]
+ restore=selected & state['excluded']
+ active=selected - restore
+ if instant:
+  change(scope,active,restore)
+ else:
+  state['pending'].symmetric_difference_update(active)
+  if restore:change(scope,restore=restore)
+  else:state['revision']+=1
 
 def table_changed(scope,widget,rows):
  edits=st.session_state[widget]['edited_rows']
@@ -108,18 +129,37 @@ def table_changed(scope,widget,rows):
  change(scope,[r for r in updates if updates[r]],[r for r in updates if not updates[r]])
 
 def reports_chart(fig,z,widget,scope):
- for excluded in [False,True]:
-  pts=z[z.Exclude==excluded]
+ state=st.session_state[scope]
+ pending=state['pending']
+ c1,c2,c3,c4=st.columns([2.1,1.6,1,1.4])
+ c1.button(f'Remove selected ({len(pending)})',type='primary',key=scope+'apply',disabled=not pending,
+           on_click=change,args=(scope,tuple(pending)),use_container_width=True)
+ c2.button('Deselect all',key=scope+'clear',disabled=not pending,on_click=clear_selection,args=(scope,),use_container_width=True)
+ c3.button('Undo',key=scope+'undo',on_click=undo,args=(scope,),disabled=not state['history'],use_container_width=True)
+ c4.button('Restore all',key=scope+'reset',on_click=change,args=(scope,(),tuple(z.Row)),disabled=not z.Exclude.any(),use_container_width=True)
+ instant=st.checkbox('Remove immediately on click',key=scope+'instant',disabled=bool(pending))
+ if instant:
+  st.caption('Click a blue dot to remove it and refit. Click an orange × to restore it.')
+ else:
+  st.caption('Click a blue dot to select it. Click a purple diamond to deselect it. Click an orange × to restore it. Only removed points leave the fit.')
+ if pending:
+  with st.container(horizontal=True):
+   for row in sorted(pending):
+    st.button(f'× Row {row}',key=scope+'unmark'+str(row),on_click=unmark,args=(scope,row),help='Deselect this report')
+ marked=z.Row.isin(pending)
+ for mask,label,color,symbol,size,action in [
+   (marked,'Selected','#8634d2','diamond',13,'Deselect'),
+   (z.Exclude,'Excluded','#c56827','x',12,'Restore'),
+   (~z.Exclude & ~marked,'Reports','#355375','circle',9,'Remove' if instant else 'Select')]:
+  pts=z[mask]
   if pts.empty:continue
   fig.add_scatter(x=pts.Speed,y=pts[target],mode='markers',
    customdata=[[str(r)] for r in pts.Row],text=pts.Date.astype(str),
-   hovertemplate='%{text} · row %{customdata[0]}<br>%{x:.2f} kn · %{y:.2f} MT/day<extra>%{fullData.name}</extra>',
-   name='Excluded' if excluded else 'Reports',
-   marker=dict(color='#c56827' if excluded else '#355375',symbol='x' if excluded else 'circle',opacity=.8,size=9))
+   hovertemplate='%{text} · row %{customdata[0]}<br>%{x:.2f} kn · %{y:.2f} MT/day<extra>Click to '+action.lower()+'</extra>',
+   name=label,marker=dict(color=color,symbol=symbol,opacity=.9,size=size))
  fig.update_layout(xaxis_title=basis+' · knots',yaxis_title=target+' · MT/day',height=490,legend_orientation='h',hovermode='closest',clickmode='event+select')
- st.caption('Click a blue dot to exclude it and refit. Orange crosses are excluded. Use Undo or untick Exclude in Observations to restore a report.')
  st.plotly_chart(fig,config={'scrollZoom':True},key=widget,on_select=partial(chart_changed,
-                 scope,widget,tuple(z.loc[~z.Exclude,'Row'])),selection_mode='points')
+                 scope,widget,tuple(z.Row),instant),selection_mode='points')
 
 out={}
 for tab,condition in zip(st.tabs(conds or ['Select condition']),conds):
@@ -131,13 +171,11 @@ for tab,condition in zip(st.tabs(conds or ['Select condition']),conds):
   scope='review:'+repr((key,v,condition,target,basis))
   state=st.session_state.setdefault(scope,dict(excluded=set(),history=[],revision=0))
   rows=tuple(z.Row)
+  state.setdefault("pending",set()).intersection_update(rows)
   version=scope+':'+str(state['revision'])+':'+hashlib.sha256(repr(rows).encode()).hexdigest()[:12]
   z.insert(0,'Exclude',z.Row.isin(state['excluded']))
   a=z[~z.Exclude]
-  info,back,reset=st.columns([4,1,1.4])
-  info.markdown(f'**{len(a)} in fit** · {len(z)-len(a)} excluded · {len(z)} qualifying reports')
-  back.button('Undo',key=scope+'undo',on_click=undo,args=(scope,),disabled=not state['history'])
-  reset.button('Restore all',key=scope+'reset',on_click=change,args=(scope,(),rows),disabled=len(a)==len(z))
+  st.markdown(f'**{len(a)} in fit** · {len(z)-len(a)} excluded · {len(z)} qualifying reports')
   with st.expander('Observations · tick Exclude to remove, untick to restore'):
    st.data_editor(z,disabled=list(z.columns[1:]),hide_index=True,key=version+'table',
                   on_change=table_changed,args=(scope,version+'table',rows))
