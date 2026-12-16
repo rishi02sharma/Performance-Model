@@ -1,3 +1,4 @@
+from functools import partial
 import streamlit as st,plotly.graph_objects as go,re,io,hashlib
 from engine import *
 from export import files
@@ -12,7 +13,8 @@ if not u:
 key=hashlib.sha256(u.getvalue()).hexdigest()[:12]
 if u.name.lower().endswith('csv'):D=pd.read_csv(u,sep=None,engine='python',encoding_errors='replace')
 else:
- book=pd.ExcelFile(u);D=book.parse(s.selectbox('Worksheet',book.sheet_names))
+ book=pd.ExcelFile(u);sheet=s.selectbox('Worksheet',book.sheet_names);D=book.parse(sheet)
+ key+=':'+sheet
 D.columns=D.columns.astype(str).str.strip()
 empty=pd.Series(np.nan,index=D.index)
 def num(a):return pd.to_numeric(a,errors='coerce').astype(float)
@@ -74,6 +76,51 @@ d=d[mask&(d.Speed>0)&(d[target]>0)].drop_duplicates(['Date','Type']).sort_values
 c=st.columns(3);lo=c[0].number_input('From · kn',.1,60.,10.);hi=c[1].number_input('To · kn',.1,60.,15.);step=c[2].number_input('Interval · kn',.01,10.,.5)
 if hi<=lo:st.warning('Increase maximum speed.');st.stop()
 grid=np.unique(np.r_[np.arange(lo,hi-1e-9,step),hi])
+# Use source row IDs because filtering and sorting change chart positions.
+def change(scope, remove=(), restore=()):
+ state=st.session_state[scope]
+ old=state['excluded']
+ new=(old | set(remove))-set(restore)
+ if new!=old:
+  state['history'].append(old)
+  state['excluded']=new
+  state['revision']+=1
+
+def undo(scope):
+ state=st.session_state[scope]
+ if state['history']:
+  state['excluded']=state['history'].pop()
+  state['revision']+=1
+
+def chart_changed(scope, widget, visible):
+ points=st.session_state[widget]['selection']['points']
+ ids={str(row):row for row in visible}
+ selected=set()
+ for point in points:
+  data=point.get('customdata')
+  if isinstance(data,list) and data and str(data[0]) in ids:
+   selected.add(ids[str(data[0])])
+ change(scope,selected)
+
+def table_changed(scope,widget,rows):
+ edits=st.session_state[widget]['edited_rows']
+ updates={rows[int(i)]:edit['Exclude'] for i,edit in edits.items() if 'Exclude' in edit}
+ change(scope,[r for r in updates if updates[r]],[r for r in updates if not updates[r]])
+
+def reports_chart(fig,z,widget,scope):
+ for excluded in [False,True]:
+  pts=z[z.Exclude==excluded]
+  if pts.empty:continue
+  fig.add_scatter(x=pts.Speed,y=pts[target],mode='markers',
+   customdata=[[str(r)] for r in pts.Row],text=pts.Date.astype(str),
+   hovertemplate='%{text} · row %{customdata[0]}<br>%{x:.2f} kn · %{y:.2f} MT/day<extra>%{fullData.name}</extra>',
+   name='Excluded' if excluded else 'Reports',
+   marker=dict(color='#c56827' if excluded else '#355375',symbol='x' if excluded else 'circle',opacity=.8,size=9))
+ fig.update_layout(xaxis_title=basis+' · knots',yaxis_title=target+' · MT/day',height=490,legend_orientation='h',hovermode='closest',clickmode='event+select')
+ st.caption('Click a blue dot to exclude it and refit. Orange crosses are excluded. Use Undo or untick Exclude in Observations to restore a report.')
+ st.plotly_chart(fig,config={'scrollZoom':True},key=widget,on_select=partial(chart_changed,
+                 scope,widget,tuple(z.loc[~z.Exclude,'Row'])),selection_mode='points')
+
 out={}
 for tab,condition in zip(st.tabs(conds or ['Select condition']),conds):
  with tab:
@@ -81,11 +128,23 @@ for tab,condition in zip(st.tabs(conds or ['Select condition']),conds):
   if z.empty:st.warning('No qualifying observations. Check filters and mappings.');continue
   med=z[target].median();mad=(z[target]-med).abs().median()
   z.loc[(z[target]-med).abs()>max(5*mad,.4*med),'Flags']+='Review consumption'
-  with st.expander('Observations · tick Exclude to remove, untick to restore'):
-   z.insert(0,'Exclude',False)
-   z=st.data_editor(z,disabled=list(z.columns[1:]),hide_index=True,key=key+condition+target)
+  scope='review:'+repr((key,v,condition,target,basis))
+  state=st.session_state.setdefault(scope,dict(excluded=set(),history=[],revision=0))
+  rows=tuple(z.Row)
+  version=scope+':'+str(state['revision'])+':'+hashlib.sha256(repr(rows).encode()).hexdigest()[:12]
+  z.insert(0,'Exclude',z.Row.isin(state['excluded']))
   a=z[~z.Exclude]
-  if len(a)<5:st.warning('At least five observations are needed to compare fits.');continue
+  info,back,reset=st.columns([4,1,1.4])
+  info.markdown(f'**{len(a)} in fit** · {len(z)-len(a)} excluded · {len(z)} qualifying reports')
+  back.button('Undo',key=scope+'undo',on_click=undo,args=(scope,),disabled=not state['history'])
+  reset.button('Restore all',key=scope+'reset',on_click=change,args=(scope,(),rows),disabled=len(a)==len(z))
+  with st.expander('Observations · tick Exclude to remove, untick to restore'):
+   st.data_editor(z,disabled=list(z.columns[1:]),hide_index=True,key=version+'table',
+                  on_change=table_changed,args=(scope,version+'table',rows))
+  if len(a)<5 or a.Speed.nunique()<2:
+   st.warning('Fit paused. Keep at least five reports and two distinct speeds. Restore points to resume.')
+   reports_chart(go.Figure(),z,version+'plot',scope)
+   continue
   T,M,best,why=evaluate(a,target,grid,cap,n,offset,free)
   L,H=a.Speed.min(),a.Speed.max()
   rating='Low'
@@ -114,15 +173,13 @@ for tab,condition in zip(st.tabs(conds or ['Select condition']),conds):
     if len(seg)<2:continue
     fig.add_scatter(x=seg.kn,y=seg.Estimate,name=m,legendgroup=m,showlegend=dash=='solid',mode='lines',line=dict(color=color,dash=dash,width=3))
     lines.append((m,seg,dash,color))
-  fig.add_scatter(x=a.Speed,y=a[target],mode='markers',text=a.Date.astype(str)+' · row '+a.Row.astype(str),name='Reports',marker=dict(color='#355375',opacity=.68,size=8))
-  fig.update_layout(xaxis_title=basis+' · knots',yaxis_title=target+' · MT/day',height=490,legend_orientation='h',hovermode='closest')
-  st.plotly_chart(fig,config={'scrollZoom':True},key=condition+'plot')
+  reports_chart(fig,z,version+'plot',scope)
   table=M[chosen](grid) if chosen else pd.DataFrame({'kn':grid})
   st.dataframe(table,hide_index=True)
   st.subheader('Model comparison')
   st.dataframe(T)
   st.caption('Bias is predicted minus actual. MAPE is a percentage. Drift is the largest fold change relative to mean consumption. Intervals use local regression uncertainty with independent, constant-variance errors and exclude model selection uncertainty. Confidence is a screening judgement.')
-  summary=f'{v} | {condition} | {basis} | {target} MT/day | {dates} | n={len(a)} | observed {L:.2f}-{H:.2f} kn | recommended {best} | confidence {rating} | displayed {chosen} ({pick}) | '+why
+  summary=f'{v} | {condition} | {basis} | {target} MT/day | {dates} | n={len(a)} | manually excluded={len(z)-len(a)} | observed {L:.2f}-{H:.2f} kn | recommended {best} | confidence {rating} | displayed {chosen} ({pick}) | '+why
   out[condition]=(summary,table,T.reset_index(),z,lines,target)
 if out:
  if st.button('Prepare Excel and PDF',type='primary'):
