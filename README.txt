@@ -21,3 +21,35 @@ These are design defaults, not vessel guarantees. Manual overrides can display r
 AE demand may be independent of speed. Review residuals and operating conditions before use.
 PDF splits wide tables into repeated sections keyed by the first column. Excluded rows
 remain identified in exports. Intervals are pointwise and may be unreliable for related reports.
+
+Review outliers on the scatter chart
+Click blue dots to mark reports. Click a purple diamond to deselect one report,
+click its × Row button for overlapping points, or use Deselect all. Marked reports remain part of the fit until you click
+Remove selected. Click an orange cross to restore a removed report and refit.
+Undo reverses the last exclusion or restoration. Restore all returns all
+currently qualifying excluded reports. For one-click removal, switch on
+Remove immediately on click with no points selected.
+Use Observations to review or change exclusion flags for overlapping dots.
+Selections are separate per file, worksheet, vessel, condition, speed basis
+and engine. Filtering clears pending selections outside the current view.
+Refresh clears session edits. Export before leaving.
+Below five reports or two distinct speeds, fitting and exports pause for that
+condition. Automatic selection still requires the checks described above.
+
+Passage dashboard
+Use Python 3.11 or 3.12. From the project root run
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+
+For Streamlit Cloud place app.py, engine.py, export.py and requirements.txt
+in the repository root and config.toml inside the .streamlit folder.
+Keep app.py as the main file. Do not upload your noon reports to GitHub.
+Use the top-right three-dot menu to select Light or Dark.
+The four KPI cards describe the included sample and automatic recommendation.
+Manual models and coloured overlays can include models rejected by validation.
+Review Model Comparison before using estimates. Chart settings controls
+the two 95% intervals and immediate removal. The prediction grid is in
+the sidebar. Prepare Report opens a preview with both download options.
+Export Excel & PDF opens the downloads directly. Both include all selected
+conditions with enough points. PDF and Excel keep the print-friendly chart
+style without the interactive interval shading. Predictions include intervals.
